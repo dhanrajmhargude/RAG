@@ -1,10 +1,12 @@
 import os
-from typing import List
+import re 
+from typing import List, Dict, Tuple
 from dotenv import load_dotenv
 from documents import DOCUMENTS, DISTRACTOR_DOCUMENTS
 import chromadb
 from google import genai
 from google.genai import types
+from rank_bm25 import BM25Okapi
 
 load_dotenv()
 
@@ -22,7 +24,6 @@ DOCUMENTS = DOCUMENTS + DISTRACTOR_DOCUMENTS
 # print(f"Loaded {len(DOCUMENTS)} document")
 # for doc in DOCUMENTS:
 #     print(f"{doc['title']} ({len(doc['content'].split())} words)")
-
 
 def chunk_recursive(text: str, max_size: int) -> List[str]:
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
@@ -173,5 +174,108 @@ def naive_rag(question: str, k: int = 5, verbose: bool = True) -> str:
     if verbose:
         print(f"\n💬 Answer:\n{answer}")
     return answer
+print(f" Built on Naive Rag {len(all_chunks)} chunks")
+naive_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
 
-naive_rag("What was ACME's total revenue in Q3 2024?")
+##Hybrid search BM25 index keyword
+
+def tokenize(text: str) -> List[str]:
+    """Simple whitespace + lowercase tokenizer for BM25."""
+    return re.findall(r'\w+', text.lower())
+
+# Build BM25 index over the same chunks
+bm25 = BM25Okapi([tokenize(c) for c in all_chunks])
+print(f" Built BM25 index over {len(all_chunks)} chunks")
+
+# --- Reciprocal Rank Fusion ---
+
+def reciprocal_rank_fusion( 
+    semantic: List[Tuple[int, float]],
+    keyword: List[Tuple[int, float]],
+    k: int = 60
+) -> List[Tuple[int, float]]:
+    """
+    Merge two ranked lists with RRF.
+    Simple, effective, no hyperparameters to tune.
+    """
+    scores = {}
+    for rank, (idx, _) in enumerate(semantic):
+        scores[idx] = scores.get(idx, 0) + 1 / (k + rank + 1)
+    for rank, (idx, _) in enumerate(keyword):
+        scores[idx] = scores.get(idx, 0) + 1 / (k + rank + 1)
+    return sorted(scores.items(), key=lambda x: x[1], reverse=True)
+
+
+# --- Hybrid search function ---
+
+def hybrid_search(question: str, k: int = 5) -> List[Dict]:
+    """Combine semantic + BM25 with RRF."""
+
+    candidate_count = min(20, len(all_chunks))
+    if candidate_count == 0:
+        return []
+
+    # Semantic search (broad, top 20)
+    sem = collection.query(
+        query_embeddings=[get_embedding(question)],
+        n_results=candidate_count
+    )
+    sem_ranked = [
+        (int(chunk_id.split("_")[1]), dist)
+        for chunk_id, dist in zip(sem["ids"][0], sem["distances"][0])
+    ]
+
+    # BM25 keyword search (top 20)
+    scores = bm25.get_scores(tokenize(question))
+    bm25_ranked = sorted(
+        enumerate(scores),
+        key=lambda x: x[1],
+        reverse=True
+    )[:candidate_count]
+
+    # Fuse
+    fused = reciprocal_rank_fusion(sem_ranked, bm25_ranked)
+
+    return [
+        {"chunk": all_chunks[idx], "meta": chunk_meta[idx], "score": sc}
+        for idx, sc in fused[:k]
+    ]
+
+
+# --- The hybrid RAG query function ---
+
+def hybrid_rag(question: str, k: int = 5, verbose: bool = True) -> str:
+    """RAG with hybrid search."""
+    results = hybrid_search(question, k)
+
+    if verbose:
+        print(f"\n🔍 Query: '{question}'")
+        print(f"\nRetrieved {len(results)} chunks (hybrid):")
+        for i, r in enumerate(results):
+            print(f"  [{i+1}] RRF={r['score']:.4f} | {r['meta']['title']}")
+            print(f"      {r['chunk'][:80]}...")
+
+    context = "\n".join(
+        f"[Source: {r['meta']['title']}]\n{r['chunk']}" for r in results
+    )
+
+    resp = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=f"""Answer based ONLY on the context below.
+    If the context doesn't have the answer, say \"I don't have enough information.\"
+    Cite your sources.
+
+    Context:
+    {context}
+
+    Question: {question}
+
+    Answer:""",
+            config=types.GenerateContentConfig(temperature=0)
+        )
+
+    answer = resp.text
+    if verbose:
+        print(f"\n Answer:\n{answer}")
+    return answer
+hybrid_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
