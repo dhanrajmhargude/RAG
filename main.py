@@ -5,8 +5,10 @@ from dotenv import load_dotenv
 from documents import DOCUMENTS, DISTRACTOR_DOCUMENTS
 import chromadb
 from google import genai
+import time
 from google.genai import types
 from rank_bm25 import BM25Okapi
+from sentence_transformers import CrossEncoder
 
 load_dotenv()
 
@@ -174,8 +176,8 @@ def naive_rag(question: str, k: int = 5, verbose: bool = True) -> str:
     if verbose:
         print(f"\n💬 Answer:\n{answer}")
     return answer
-print(f" Built on Naive Rag {len(all_chunks)} chunks")
-naive_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
+# print(f" Built on Naive Rag {len(all_chunks)} chunks")
+# naive_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
 
 ##Hybrid search BM25 index keyword
 
@@ -185,7 +187,7 @@ def tokenize(text: str) -> List[str]:
 
 # Build BM25 index over the same chunks
 bm25 = BM25Okapi([tokenize(c) for c in all_chunks])
-print(f" Built BM25 index over {len(all_chunks)} chunks")
+# print(f" Built BM25 index over {len(all_chunks)} chunks")
 
 # --- Reciprocal Rank Fusion ---
 
@@ -278,4 +280,168 @@ def hybrid_rag(question: str, k: int = 5, verbose: bool = True) -> str:
     if verbose:
         print(f"\n Answer:\n{answer}")
     return answer
-hybrid_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
+#hybrid_rag("What is the Slack rollback command and what are the security requirements for remote workers?")
+
+def contextualize_chunk(chunk: str, full_doc: str, title: str) -> str:
+    """Prepend LLM-generated context to a chunk before embedding."""
+    resp = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=f"""<document title="{title}">
+    {full_doc}
+    </document>
+
+    Here is a chunk from that document:
+    <chunk>
+    {chunk}
+    </chunk>
+
+    Write a SHORT (2-3 sentence) context that situates this chunk within the document.
+    Include: which document, what section/topic, key entities or time periods.
+    This will be prepended to the chunk for search.
+
+    Context:""",
+    config=types.GenerateContentConfig(
+            max_output_tokens=150
+        )
+    )
+    ctx = resp.text.strip()
+    return f"{ctx}\n\n{chunk}"
+
+# --- Contextualize all chunks (makes LLM calls — takes 1-2 min) ---
+
+ctx_chunks = []
+
+print("Contextualizing chunks... (LLM call per chunk, patience)")
+
+for i, (chunk, doc) in enumerate(zip(all_chunks, chunk_meta)):
+    ctx_chunks.append(
+        contextualize_chunk(chunk, doc["content"], doc["title"])
+    )
+
+    print(f"  {i + 1}/{len(all_chunks)} done")
+    time.sleep(5)
+
+# --- Re-embed and store contextualized chunks ---
+
+try: chroma.delete_collection("ctx_rag")
+except: pass
+
+ctx_collection = chroma.create_collection("ctx_rag", metadata={"hnsw:space": "cosine"})
+
+ctx_embs = get_embeddings(ctx_chunks)
+ctx_collection.add(
+    ids=[f"ctx_{i}" for i in range(len(ctx_chunks))],
+    embeddings=ctx_embs,
+    documents=ctx_chunks,
+    metadatas=chunk_meta
+)
+
+# BM25 on contextualized chunks too
+ctx_bm25 = BM25Okapi([tokenize(c) for c in ctx_chunks])
+
+print(f"✅ Stored {len(ctx_chunks)} contextualized chunks")
+
+# ---- Hybrid seatch 
+def ctx_hybrid_search(question: str, k: int = 5) -> List[Dict]:
+    """Hybrid search over contextualized chunks."""
+    sem = ctx_collection.query(query_embeddings=[get_embedding(question)], n_results=20)
+    sem_ranked = [
+        (int(id.split("_")[1]), dist)
+        for id, dist in zip(sem["ids"][0], sem["distances"][0])
+    ]
+
+    scores = ctx_bm25.get_scores(tokenize(question))
+    bm25_ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)[:20]
+
+    fused = reciprocal_rank_fusion(sem_ranked, bm25_ranked)
+
+    return [
+        {
+            "chunk": ctx_chunks[idx],
+            "original": all_chunks[idx],
+            "meta": chunk_meta[idx],
+            "score": sc
+        }
+        for idx, sc in fused[:k]
+    ]
+
+# --- Test: the cross-doc question that's hard for naive RAG ---
+
+results = ctx_hybrid_search("What is ACME's AI strategy and how does it connect to current products?")
+print("Top 3 contextualized results:")
+for i, r in enumerate(results[:3]):
+    print(f"\n[{i+1}] {r['meta']['title']}")
+    print(f"    {r['chunk'][:150]}...")
+
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+
+def rerank(question: str, results: List[Dict], top_k: int = 3) -> List[Dict]:
+    """Rerank results with cross-encoder."""
+    pairs = [(question, r["chunk"]) for r in results]
+    scores = reranker.predict(pairs)
+    for r, s in zip(results, scores):
+        r["rerank_score"] = float(s)
+    return sorted(results, key=lambda x: x["rerank_score"], reverse=True)[:top_k]
+
+
+def full_rag(question: str, verbose: bool = True) -> str:
+    """
+    The full pipeline:
+    Contextual chunks → Hybrid search (top 10) → Rerank (top 3) → Generate
+    """
+    results = ctx_hybrid_search(question, k=10)
+    top = rerank(question, results, top_k=3)
+
+    if verbose:
+        print(f"\n🔍 Query: '{question}'")
+        print(f"\nTop 3 after reranking:")
+        for i, r in enumerate(top):
+            print(f"  [{i+1}] rerank={r['rerank_score']:.3f} | {r['meta']['title']}")
+            print(f"      {r['chunk'][:100]}...")
+
+    context = "\n".join(
+        f"[Source: {r['meta']['title']}]\n{r['chunk']}" for r in top
+    )
+
+    resp = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=f"""Answer based ONLY on the context below.
+If the context doesn't have the answer, say \"I don't have enough information.\"
+Cite your sources.
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:""",
+        config=types.GenerateContentConfig(temperature=0)
+    )
+
+    answer = resp.text
+    if verbose:
+        print(f"\n💬 Answer:\n{answer}")
+    return answer
+
+
+# --- Test the full contextual RAG pipeline ---
+
+full_rag("What is ACME's AI strategy and how does it connect to current products?")
+
+Q = "What is the Slack rollback command and what are the security requirements for remote workers?"
+
+print("=" * 60)
+print("🔴 APPROACH 1: Naive RAG (semantic only)")
+print("=" * 60)
+naive_rag(Q)
+
+print("\n\n" + "=" * 60)
+print("🟡 APPROACH 2: Hybrid Search (semantic + BM25)")
+print("=" * 60)
+hybrid_rag(Q)
+
+print("\n\n" + "=" * 60)
+print("🟢 APPROACH 3: Full Pipeline (contextual + hybrid + reranker)")
+print("=" * 60)
+full_rag(Q)
